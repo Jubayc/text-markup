@@ -1,0 +1,59 @@
+{
+  "name": "my-vscode-extension",
+  "displayName": "My VS Code Extension",
+  "description": "",
+  "version": "0.0.1",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./out/extension.js",
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "test": "npm run compile && node --test"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "my-vscode-extension.drawArrow",
+        "title": "Dessiner une flèche"
+      },
+      {
+        "command": "my-vscode-extension.cancelDrawing",
+        "title": "Annuler le dessin de flèche",
+        "enablement": "my-vscode-extension.arrowDrawing"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "my-vscode-extension.cancelDrawing",
+        "key": "escape",
+        "when": "editorTextFocus && my-vscode-extension.arrowDrawing"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "my-vscode-extension.drawArrow",
+          "when": "resourceExtname == .txt",
+          "group": "navigation@1"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "my-vscode-extension.drawArrow",
+          "when": "resourceExtname == .txt"
+        }
+      ]
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.80.0",
+    "typescript": "^5.0.0"
+  }
+}

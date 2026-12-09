@@ -1,0 +1,12 @@
+                        classA                                              
+                          ||||
+            +-------------++++-------------------------------------------+
+            |               |             |                |             |
+            |               |             |                |             |
+            v               v             v                |             v
+        classB          classC          classD          clavsE        classF
+
+
+
+
+objet1    objet2    objet1    objet2  objet1    objet2    objetN        objetD
