@@ -1,17 +1,22 @@
 import * as vscode from 'vscode';
 import { applyArrowCellsToLine, createArrow, type GridPoint } from './arrow';
+import { createRectangle } from './rectangle';
 import {
   mapOffset,
   normalizeTemporaryRanges,
   rebaseTemporaryRanges,
+  type OffsetChange,
   type OffsetRange,
 } from './temporaryPadding';
 import { clearArrowEdit, trackArrowEdit } from './arrowEditTracker';
 import { HighlightController } from './highlights';
 
 const commandId = 'my-vscode-extension.drawArrow';
+const rectangleCommandId = 'my-vscode-extension.drawRectangle';
 const cancelCommandId = 'my-vscode-extension.cancelDrawing';
 const drawingContextKey = 'my-vscode-extension.arrowDrawing';
+
+type DrawingMode = 'arrow' | 'rectangle';
 
 interface InsertedPadding {
   line: number;
@@ -20,6 +25,7 @@ interface InsertedPadding {
 }
 
 interface DrawingState {
+  mode: DrawingMode;
   documentUri: string;
   editor: vscode.TextEditor;
   start: GridPoint;
@@ -226,11 +232,93 @@ async function prepareVisibleLines(state: DrawingState): Promise<void> {
   }
 }
 
+async function drawRectangleInEditor(
+  state: DrawingState,
+  editor: vscode.TextEditor,
+  end: GridPoint,
+): Promise<void> {
+  const rectangle = createRectangle(state.start, end);
+  if (!rectangle) {
+    await cancelDrawing(state);
+    return;
+  }
+
+  state.finishing = true;
+  const document = editor.document;
+  const changes: OffsetChange[] = [];
+  try {
+    const applied = await editor.edit((builder) => {
+      for (const [lineNumber, cells] of rectangle) {
+        const line = document.lineAt(lineNumber);
+        const appendedEnd = Math.max(...cells.keys());
+        if (appendedEnd >= line.text.length) {
+          const appended = Array.from(
+            { length: appendedEnd - line.text.length + 1 },
+            (_, index) => cells.get(line.text.length + index) ?? ' ',
+          ).join('');
+          builder.insert(line.range.end, appended);
+          changes.push({
+            rangeOffset: document.offsetAt(line.range.end),
+            rangeLength: 0,
+            text: appended,
+          });
+        }
+
+        for (const [character, value] of cells) {
+          if (character >= line.text.length || line.text[character] === value) {
+            continue;
+          }
+          const start = new vscode.Position(lineNumber, character);
+          builder.replace(new vscode.Range(start, start.translate(0, 1)), value);
+          changes.push({
+            rangeOffset: document.offsetAt(start),
+            rangeLength: 1,
+            text: value,
+          });
+        }
+      }
+    }, {
+      undoStopBefore: !state.hasPrepared,
+      undoStopAfter: false,
+    });
+    if (!applied) {
+      void vscode.window.showErrorMessage('Impossible de dessiner le rectangle dans le fichier.');
+      await removeTemporaryPadding(editor, state, {
+        undoStopBefore: false,
+        undoStopAfter: true,
+      });
+      return;
+    }
+
+    state.temporaryRanges = rebaseTemporaryRanges(state.temporaryRanges, changes);
+    const cleaned = await removeTemporaryPadding(editor, state, {
+      undoStopBefore: false,
+      undoStopAfter: true,
+    });
+    if (!cleaned && !document.isClosed) {
+      void vscode.window.showErrorMessage('Les espaces temporaires du rectangle n’ont pas pu être supprimés.');
+    }
+  } catch (error) {
+    void vscode.window.showErrorMessage(`Impossible de dessiner le rectangle : ${String(error)}`);
+    await removeTemporaryPadding(editor, state, {
+      undoStopBefore: false,
+      undoStopAfter: true,
+    });
+  } finally {
+    clearDrawingState(state);
+  }
+}
+
 async function drawInEditor(
   state: DrawingState,
   editor: vscode.TextEditor,
   end: GridPoint,
 ): Promise<void> {
+  if (state.mode === 'rectangle') {
+    await drawRectangleInEditor(state, editor, end);
+    return;
+  }
+
   state.finishing = true;
   const arrow = createArrow(state.start, end);
   const updatedLines = new Map<number, string>();
@@ -287,37 +375,43 @@ async function drawInEditor(
 
 export function activate(context: vscode.ExtensionContext): void {
   new HighlightController(context);
-  context.subscriptions.push(
-    vscode.commands.registerCommand(commandId, async () => {
-      const editor = vscode.window.activeTextEditor;
-      if (!editor || !isTxtDocument(editor.document)) {
-        void vscode.window.showErrorMessage('Cette commande est disponible uniquement dans les fichiers .txt.');
-        return;
-      }
+  const startDrawing = async (mode: DrawingMode): Promise<void> => {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor || !isTxtDocument(editor.document)) {
+      void vscode.window.showErrorMessage('Cette commande est disponible uniquement dans les fichiers .txt.');
+      return;
+    }
 
-      if (drawingState) {
-        await cancelDrawing(drawingState);
-      }
-      const state: DrawingState = {
-        documentUri: editor.document.uri.toString(),
-        editor,
-        start: editor.selection.active,
-        statusMessage: vscode.window.setStatusBarMessage(
-          'Cliquez dans le même fichier .txt pour choisir l’arrivée de la flèche. Échap annule.',
-        ),
-        originalLineLengths: new Map(),
-        originalLines: new Map(),
-        temporaryRanges: [],
-        internalEditVersions: new Set(),
-        hasPrepared: false,
-        preparing: false,
-        prepareAgain: false,
-        finishing: false,
-      };
-      drawingState = state;
-      setDrawingContext(true);
-      await prepareVisibleLines(state);
-    }),
+    if (drawingState) {
+      await cancelDrawing(drawingState);
+    }
+    const state: DrawingState = {
+      mode,
+      documentUri: editor.document.uri.toString(),
+      editor,
+      start: editor.selection.active,
+      statusMessage: vscode.window.setStatusBarMessage(
+        mode === 'arrow'
+          ? 'Cliquez dans le même fichier .txt pour choisir l’arrivée de la flèche. Échap annule.'
+          : 'Cliquez dans le même fichier .txt pour choisir le coin opposé du rectangle. Échap annule.',
+      ),
+      originalLineLengths: new Map(),
+      originalLines: new Map(),
+      temporaryRanges: [],
+      internalEditVersions: new Set(),
+      hasPrepared: false,
+      preparing: false,
+      prepareAgain: false,
+      finishing: false,
+    };
+    drawingState = state;
+    setDrawingContext(true);
+    await prepareVisibleLines(state);
+  };
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand(commandId, async () => startDrawing('arrow')),
+    vscode.commands.registerCommand(rectangleCommandId, async () => startDrawing('rectangle')),
     vscode.commands.registerCommand(cancelCommandId, async () => {
       if (drawingState) {
         await cancelDrawing(drawingState);

@@ -23,6 +23,10 @@
         "title": "Dessiner une flèche"
       },
       {
+        "command": "my-vscode-extension.drawRectangle",
+        "title": "Draw Rectangle"
+      },
+      {
         "command": "my-vscode-extension.cancelDrawing",
         "title": "Annuler le dessin de flèche",
         "enablement": "my-vscode-extension.arrowDrawing"
@@ -68,11 +72,20 @@
           "command": "my-vscode-extension.drawArrow",
           "when": "resourceExtname == .txt",
           "group": "navigation@1"
+        },
+        {
+          "command": "my-vscode-extension.drawRectangle",
+          "when": "resourceExtname == .txt",
+          "group": "navigation@1.1"
         }
       ],
       "commandPalette": [
         {
           "command": "my-vscode-extension.drawArrow",
+          "when": "resourceExtname == .txt"
+        },
+        {
+          "command": "my-vscode-extension.drawRectangle",
           "when": "resourceExtname == .txt"
         }
       ]
