@@ -26,6 +26,18 @@
         "command": "my-vscode-extension.cancelDrawing",
         "title": "Annuler le dessin de flèche",
         "enablement": "my-vscode-extension.arrowDrawing"
+      },
+      {
+        "command": "my-vscode-extension.highlight",
+        "title": "Highlight"
+      },
+      {
+        "command": "my-vscode-extension.chooseHighlightColor",
+        "title": "Choose Highlight Color"
+      },
+      {
+        "command": "my-vscode-extension.removeHighlight",
+        "title": "Remove Highlight"
       }
     ],
     "keybindings": [
@@ -37,6 +49,21 @@
     ],
     "menus": {
       "editor/context": [
+        {
+          "command": "my-vscode-extension.highlight",
+          "when": "resourceExtname == .txt && editorHasSelection",
+          "group": "navigation@2"
+        },
+        {
+          "command": "my-vscode-extension.chooseHighlightColor",
+          "when": "resourceExtname == .txt && editorHasSelection",
+          "group": "navigation@3"
+        },
+        {
+          "command": "my-vscode-extension.removeHighlight",
+          "when": "resourceExtname == .txt && editorHasSelection",
+          "group": "navigation@4"
+        },
         {
           "command": "my-vscode-extension.drawArrow",
           "when": "resourceExtname == .txt",

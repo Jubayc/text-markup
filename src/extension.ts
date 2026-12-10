@@ -6,6 +6,8 @@ import {
   rebaseTemporaryRanges,
   type OffsetRange,
 } from './temporaryPadding';
+import { clearArrowEdit, trackArrowEdit } from './arrowEditTracker';
+import { HighlightController } from './highlights';
 
 const commandId = 'my-vscode-extension.drawArrow';
 const cancelCommandId = 'my-vscode-extension.cancelDrawing';
@@ -99,12 +101,14 @@ async function removeTemporaryPadding(
 
   const expectedVersion = document.version + 1;
   state.internalEditVersions.add(expectedVersion);
+  trackArrowEdit(document.uri.toString(), expectedVersion, true);
   try {
     const applied = await editor.edit((builder) => {
       for (const range of deletions) {
         builder.delete(range);
       }
     }, undoStops);
+    clearArrowEdit(document.uri.toString(), expectedVersion);
     if (!applied) {
       state.internalEditVersions.delete(expectedVersion);
     } else {
@@ -113,6 +117,7 @@ async function removeTemporaryPadding(
     return applied;
   } catch (error) {
     state.internalEditVersions.delete(expectedVersion);
+    clearArrowEdit(document.uri.toString(), expectedVersion);
     void vscode.window.showErrorMessage(`Impossible de nettoyer les espaces temporaires : ${String(error)}`);
     return false;
   }
@@ -177,6 +182,7 @@ async function prepareVisibleLines(state: DrawingState): Promise<void> {
 
       const expectedVersion = document.version + 1;
       state.internalEditVersions.add(expectedVersion);
+      trackArrowEdit(document.uri.toString(), expectedVersion, true);
       try {
         const applied = await editor.edit((builder) => {
           for (const addition of additions) {
@@ -187,6 +193,7 @@ async function prepareVisibleLines(state: DrawingState): Promise<void> {
           undoStopBefore: !state.hasPrepared,
           undoStopAfter: false,
         });
+        clearArrowEdit(document.uri.toString(), expectedVersion);
         if (!applied) {
           state.internalEditVersions.delete(expectedVersion);
           void vscode.window.showErrorMessage('Impossible de préparer les lignes visibles.');
@@ -195,6 +202,7 @@ async function prepareVisibleLines(state: DrawingState): Promise<void> {
         }
       } catch (error) {
         state.internalEditVersions.delete(expectedVersion);
+        clearArrowEdit(document.uri.toString(), expectedVersion);
         void vscode.window.showErrorMessage(`Impossible de préparer les lignes visibles : ${String(error)}`);
         await cancelDrawing(state);
         return;
@@ -243,6 +251,7 @@ async function drawInEditor(
     .sort(([left], [right]) => left - right);
   const expectedVersion = editor.document.version + 1;
   state.internalEditVersions.add(expectedVersion);
+  trackArrowEdit(editor.document.uri.toString(), expectedVersion, false);
   try {
     const applied = await editor.edit((builder) => {
       for (const [lineNumber, text] of changedLines) {
@@ -252,6 +261,7 @@ async function drawInEditor(
       undoStopBefore: !state.hasPrepared,
       undoStopAfter: true,
     });
+    clearArrowEdit(editor.document.uri.toString(), expectedVersion);
     if (!applied) {
       state.internalEditVersions.delete(expectedVersion);
       void vscode.window.showErrorMessage('Impossible d’écrire la flèche dans le fichier.');
@@ -264,6 +274,7 @@ async function drawInEditor(
     }
   } catch (error) {
     state.internalEditVersions.delete(expectedVersion);
+    clearArrowEdit(editor.document.uri.toString(), expectedVersion);
     void vscode.window.showErrorMessage(`Impossible d’écrire la flèche : ${String(error)}`);
     await removeTemporaryPadding(editor, state, {
       undoStopBefore: true,
@@ -275,6 +286,7 @@ async function drawInEditor(
 }
 
 export function activate(context: vscode.ExtensionContext): void {
+  new HighlightController(context);
   context.subscriptions.push(
     vscode.commands.registerCommand(commandId, async () => {
       const editor = vscode.window.activeTextEditor;
@@ -355,6 +367,7 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
       if (state.internalEditVersions.delete(event.document.version)) {
+        clearArrowEdit(state.documentUri, event.document.version);
         return;
       }
 
