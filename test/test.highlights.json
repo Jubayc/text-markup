@@ -1,4 +1,15 @@
 {
   "version": 1,
-  "highlights": []
+  "highlights": [
+    {
+      "start": 133,
+      "end": 139,
+      "color": "orange"
+    },
+    {
+      "start": 564,
+      "end": 570,
+      "color": "orange"
+    }
+  ]
 }

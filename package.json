@@ -28,7 +28,7 @@
       },
       {
         "command": "my-vscode-extension.cancelDrawing",
-        "title": "Annuler le dessin de flèche",
+        "title": "Cancel drawing",
         "enablement": "my-vscode-extension.arrowDrawing"
       },
       {

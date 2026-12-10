@@ -4,6 +4,7 @@ const { applyArrowCellsToLine, createArrow } = require('../out/arrow.js');
 const {
   normalizeTemporaryRanges,
   rebaseTemporaryRanges,
+  removeRetainedRanges,
 } = require('../out/temporaryPadding.js');
 
 function renderArrow(start, end) {
@@ -121,5 +122,15 @@ test('merges temporary padding appended in a later visible range', () => {
       { start: 5, end: 8 },
     ]),
     [{ start: 3, end: 8 }],
+  );
+});
+
+test('keeps spaces before the final arrow cell and removes only trailing padding', () => {
+  assert.deepEqual(
+    removeRetainedRanges(
+      [{ start: 5, end: 15 }, { start: 20, end: 30 }],
+      [{ start: 5, end: 10 }, { start: 20, end: 25 }],
+    ),
+    [{ start: 10, end: 15 }, { start: 25, end: 30 }],
   );
 });

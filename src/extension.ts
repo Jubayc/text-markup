@@ -1,9 +1,10 @@
 import * as vscode from 'vscode';
-import { applyArrowCellsToLine, createArrow, type GridPoint } from './arrow';
+import { createArrow, type GridPoint } from './arrow';
 import { createRectangle } from './rectangle';
 import {
   mapOffset,
   normalizeTemporaryRanges,
+  removeRetainedRanges,
   rebaseTemporaryRanges,
   type OffsetChange,
   type OffsetRange,
@@ -30,8 +31,6 @@ interface DrawingState {
   editor: vscode.TextEditor;
   start: GridPoint;
   statusMessage: vscode.Disposable;
-  originalLineLengths: Map<number, number>;
-  originalLines: Map<number, string>;
   temporaryRanges: OffsetRange[];
   internalEditVersions: Set<number>;
   hasPrepared: boolean;
@@ -171,10 +170,6 @@ async function prepareVisibleLines(state: DrawingState): Promise<void> {
         if (paddingLength <= 0) {
           continue;
         }
-        if (!state.originalLines.has(line.lineNumber)) {
-          state.originalLines.set(line.lineNumber, line.text);
-          state.originalLineLengths.set(line.lineNumber, line.text.length);
-        }
         additions.push({
           line: line.lineNumber,
           offset: document.offsetAt(line.range.end),
@@ -242,18 +237,33 @@ async function drawRectangleInEditor(
     await cancelDrawing(state);
     return;
   }
+  await applyDrawing(state, editor, rectangle);
+}
 
+async function applyDrawing(
+  state: DrawingState,
+  editor: vscode.TextEditor,
+  cellsByLine: ReadonlyMap<number, ReadonlyMap<number, string>>,
+): Promise<void> {
   state.finishing = true;
   const document = editor.document;
   const changes: OffsetChange[] = [];
+  const expectedVersion = document.version + 1;
+  state.internalEditVersions.add(expectedVersion);
+  if (state.mode === 'arrow') {
+    trackArrowEdit(document.uri.toString(), expectedVersion, false);
+  }
   try {
     const applied = await editor.edit((builder) => {
-      for (const [lineNumber, cells] of rectangle) {
+      for (const [lineNumber, cells] of cellsByLine) {
+        if (cells.size === 0) {
+          continue;
+        }
         const line = document.lineAt(lineNumber);
-        const appendedEnd = Math.max(...cells.keys());
-        if (appendedEnd >= line.text.length) {
+        const lastCharacter = Math.max(...cells.keys());
+        if (lastCharacter >= line.text.length) {
           const appended = Array.from(
-            { length: appendedEnd - line.text.length + 1 },
+            { length: lastCharacter - line.text.length + 1 },
             (_, index) => cells.get(line.text.length + index) ?? ' ',
           ).join('');
           builder.insert(line.range.end, appended);
@@ -281,8 +291,10 @@ async function drawRectangleInEditor(
       undoStopBefore: !state.hasPrepared,
       undoStopAfter: false,
     });
+    clearArrowEdit(document.uri.toString(), expectedVersion);
     if (!applied) {
-      void vscode.window.showErrorMessage('Impossible de dessiner le rectangle dans le fichier.');
+      state.internalEditVersions.delete(expectedVersion);
+      void vscode.window.showErrorMessage('Impossible d’écrire le dessin dans le fichier.');
       await removeTemporaryPadding(editor, state, {
         undoStopBefore: false,
         undoStopAfter: true,
@@ -291,15 +303,35 @@ async function drawRectangleInEditor(
     }
 
     state.temporaryRanges = rebaseTemporaryRanges(state.temporaryRanges, changes);
+    const retainedAlignment: OffsetRange[] = [];
+    for (const [lineNumber, cells] of cellsByLine) {
+      if (cells.size === 0) {
+        continue;
+      }
+      const lastDrawnCharacter = Math.max(...cells.keys());
+      const requiredEnd = document.offsetAt(new vscode.Position(lineNumber, lastDrawnCharacter + 1));
+      for (const range of state.temporaryRanges) {
+        const start = document.positionAt(range.start);
+        if (start.line === lineNumber && requiredEnd > range.start) {
+          retainedAlignment.push({
+            start: range.start,
+            end: Math.min(range.end, requiredEnd),
+          });
+        }
+      }
+    }
+    state.temporaryRanges = removeRetainedRanges(state.temporaryRanges, retainedAlignment);
     const cleaned = await removeTemporaryPadding(editor, state, {
       undoStopBefore: false,
       undoStopAfter: true,
     });
     if (!cleaned && !document.isClosed) {
-      void vscode.window.showErrorMessage('Les espaces temporaires du rectangle n’ont pas pu être supprimés.');
+      void vscode.window.showErrorMessage('Les espaces temporaires inutilisés n’ont pas pu être supprimés.');
     }
   } catch (error) {
-    void vscode.window.showErrorMessage(`Impossible de dessiner le rectangle : ${String(error)}`);
+    state.internalEditVersions.delete(expectedVersion);
+    clearArrowEdit(document.uri.toString(), expectedVersion);
+    void vscode.window.showErrorMessage(`Impossible d’écrire le dessin : ${String(error)}`);
     await removeTemporaryPadding(editor, state, {
       undoStopBefore: false,
       undoStopAfter: true,
@@ -319,58 +351,11 @@ async function drawInEditor(
     return;
   }
 
-  state.finishing = true;
   const arrow = createArrow(state.start, end);
-  const updatedLines = new Map<number, string>();
-
-  for (const [lineNumber, originalText] of state.originalLines) {
-    updatedLines.set(lineNumber, originalText);
+  if (!arrow) {
+    void vscode.window.showInformationMessage('Choisissez un point d’arrivée différent du départ.');
   }
-  if (arrow) {
-    for (const [lineNumber, cells] of arrow) {
-      const originalText =
-        state.originalLines.get(lineNumber) ?? editor.document.lineAt(lineNumber).text;
-      updatedLines.set(lineNumber, applyArrowCellsToLine(originalText, cells));
-    }
-  }
-
-  const changedLines = [...updatedLines]
-    .filter(([lineNumber, text]) => editor.document.lineAt(lineNumber).text !== text)
-    .sort(([left], [right]) => left - right);
-  const expectedVersion = editor.document.version + 1;
-  state.internalEditVersions.add(expectedVersion);
-  trackArrowEdit(editor.document.uri.toString(), expectedVersion, false);
-  try {
-    const applied = await editor.edit((builder) => {
-      for (const [lineNumber, text] of changedLines) {
-        builder.replace(editor.document.lineAt(lineNumber).range, text);
-      }
-    }, {
-      undoStopBefore: !state.hasPrepared,
-      undoStopAfter: true,
-    });
-    clearArrowEdit(editor.document.uri.toString(), expectedVersion);
-    if (!applied) {
-      state.internalEditVersions.delete(expectedVersion);
-      void vscode.window.showErrorMessage('Impossible d’écrire la flèche dans le fichier.');
-      await removeTemporaryPadding(editor, state, {
-        undoStopBefore: true,
-        undoStopAfter: true,
-      });
-    } else if (!arrow) {
-      void vscode.window.showInformationMessage('Choisissez un point d’arrivée différent du départ.');
-    }
-  } catch (error) {
-    state.internalEditVersions.delete(expectedVersion);
-    clearArrowEdit(editor.document.uri.toString(), expectedVersion);
-    void vscode.window.showErrorMessage(`Impossible d’écrire la flèche : ${String(error)}`);
-    await removeTemporaryPadding(editor, state, {
-      undoStopBefore: true,
-      undoStopAfter: true,
-    });
-  } finally {
-    clearDrawingState(state);
-  }
+  await applyDrawing(state, editor, arrow ?? new Map());
 }
 
 export function activate(context: vscode.ExtensionContext): void {
@@ -395,8 +380,6 @@ export function activate(context: vscode.ExtensionContext): void {
           ? 'Cliquez dans le même fichier .txt pour choisir l’arrivée de la flèche. Échap annule.'
           : 'Cliquez dans le même fichier .txt pour choisir le coin opposé du rectangle. Échap annule.',
       ),
-      originalLineLengths: new Map(),
-      originalLines: new Map(),
       temporaryRanges: [],
       internalEditVersions: new Set(),
       hasPrepared: false,

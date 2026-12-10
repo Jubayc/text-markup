@@ -1,7 +1,14 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { applyRectangleCellsToLine, createRectangle } = require('../out/rectangle.js');
-const { rebaseTemporaryRanges } = require('../out/temporaryPadding.js');
+const {
+  rebaseTemporaryRanges,
+  removeRetainedRanges,
+} = require('../out/temporaryPadding.js');
+const {
+  rebaseHighlights,
+  rebaseHighlightPositions,
+} = require('../out/highlightLogic.js');
 
 function renderRectangle(first, second) {
   const cells = createRectangle(first, second);
@@ -62,7 +69,17 @@ test('pads blank and short lines only through the rectangle edge', () => {
   assert.equal(applyRectangleCellsToLine('abc', rectangle.get(2)), 'ab+---+');
 });
 
-test('leaves temporary padding outside the border available for cleanup', () => {
+test('preserves padding needed to align the border and cleans only its unused tail', () => {
+  assert.deepEqual(
+    removeRetainedRanges(
+      [{ start: 10, end: 20 }, { start: 30, end: 40 }],
+      [{ start: 10, end: 16 }],
+    ),
+    [{ start: 16, end: 20 }, { start: 30, end: 40 }],
+  );
+});
+
+test('removes temporary cells replaced by drawing while preserving other padding', () => {
   assert.deepEqual(
     rebaseTemporaryRanges(
       [{ start: 2, end: 8 }],
@@ -73,6 +90,13 @@ test('leaves temporary padding outside the border available for cleanup', () => 
     ),
     [{ start: 2, end: 3 }, { start: 4, end: 7 }],
   );
+  assert.deepEqual(
+    removeRetainedRanges(
+      [{ start: 2, end: 3 }, { start: 4, end: 7 }],
+      [{ start: 2, end: 6 }],
+    ),
+    [{ start: 6, end: 7 }],
+  );
 });
 
 test('cancellation cleanup removes the temporary padding range', () => {
@@ -82,5 +106,22 @@ test('cancellation cleanup removes the temporary padding range', () => {
       [{ rangeOffset: 4, rangeLength: 6, text: '' }],
     ),
     [],
+  );
+});
+
+test('temporary space insertion and cleanup do not remove an existing highlight', () => {
+  const highlighted = [{ start: 0, end: 3, color: 'orange' }];
+  const afterPadding = rebaseHighlightPositions(highlighted, [
+    { rangeOffset: 3, rangeLength: 0, text: '        ' },
+  ]);
+  const afterDrawing = rebaseHighlights(afterPadding, [
+    { rangeOffset: 4, rangeLength: 1, text: '+' },
+    { rangeOffset: 8, rangeLength: 1, text: '+' },
+  ]);
+  assert.deepEqual(
+    rebaseHighlightPositions(afterDrawing, [
+      { rangeOffset: 9, rangeLength: 2, text: '' },
+    ]),
+    highlighted,
   );
 });

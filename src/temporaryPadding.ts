@@ -45,6 +45,29 @@ export function normalizeTemporaryRanges(ranges: OffsetRange[]): OffsetRange[] {
   return normalized;
 }
 
+export function removeRetainedRanges(
+  ranges: readonly OffsetRange[],
+  retained: readonly OffsetRange[],
+): OffsetRange[] {
+  let remaining = ranges.map((range) => ({ ...range }));
+  for (const keep of retained) {
+    remaining = remaining.flatMap((range) => {
+      if (keep.end <= range.start || keep.start >= range.end) {
+        return [range];
+      }
+      const fragments: OffsetRange[] = [];
+      if (keep.start > range.start) {
+        fragments.push({ start: range.start, end: keep.start });
+      }
+      if (keep.end < range.end) {
+        fragments.push({ start: keep.end, end: range.end });
+      }
+      return fragments;
+    });
+  }
+  return normalizeTemporaryRanges(remaining);
+}
+
 export function rebaseTemporaryRanges(
   ranges: readonly OffsetRange[],
   changes: readonly OffsetChange[],
