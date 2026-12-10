@@ -23,7 +23,7 @@ interface DocumentHighlights {
   uri: vscode.Uri;
   companionUri: vscode.Uri;
   highlights: HighlightRange[];
-  loaded: Promise<void>;
+  updateQueue: Promise<void>;
   writeQueue: Promise<void>;
   savePending: boolean;
 }
@@ -47,7 +47,6 @@ function cssColor(color: (typeof highlightPalette)[number]): string {
 
 export class HighlightController implements vscode.Disposable {
   private readonly documents = new Map<string, DocumentHighlights>();
-  private readonly changeQueues = new Map<string, Promise<void>>();
   private readonly decorations = new Map<HighlightColor, vscode.TextEditorDecorationType>();
   private readonly disposables: vscode.Disposable[] = [];
 
@@ -78,44 +77,52 @@ export class HighlightController implements vscode.Disposable {
       }),
       vscode.workspace.onDidOpenTextDocument((document) => {
         if (isTxtDocument(document)) {
-          void this.ensureDocument(document).then(() => this.refreshDocument(document));
+          this.loadAndRefresh(document);
         }
       }),
       vscode.window.onDidChangeActiveTextEditor((editor) => {
         if (editor && isTxtDocument(editor.document)) {
-          void this.ensureDocument(editor.document).then(() => this.refreshDocument(editor.document));
+          this.loadAndRefresh(editor.document);
         }
       }),
       vscode.workspace.onDidChangeTextDocument((event) => {
-        const key = event.document.uri.toString();
-        const arrowEdit = getArrowEdit(key, event.document.version);
-        const previous = this.changeQueues.get(key) ?? Promise.resolve();
-        const next = previous.then(() =>
+        const { document, contentChanges } = event;
+        if (!isTxtDocument(document) || contentChanges.length === 0) {
+          return;
+        }
+        const arrowEdit = getArrowEdit(document.uri.toString(), document.version);
+        const state = this.ensureDocument(document, contentChanges);
+        void this.enqueueUpdate(state, () =>
           this.handleDocumentChange(
-            event.document,
-            event.contentChanges,
+            state,
+            contentChanges,
             arrowEdit?.internal === true,
-            arrowEdit?.temporary === true,
           ),
-        ).catch((error: unknown) => {
-          void vscode.window.showErrorMessage(`Impossible de mettre à jour les surlignages : ${String(error)}`);
-        });
-        this.changeQueues.set(key, next);
+        );
+      }),
+      vscode.workspace.onDidSaveTextDocument((document) => {
+        const state = this.documents.get(document.uri.toString());
+        if (state?.document === document) {
+          void this.enqueueUpdate(state, () => this.scheduleSave(state));
+        }
       }),
       vscode.workspace.onDidCloseTextDocument((document) => {
         const key = document.uri.toString();
         const state = this.documents.get(key);
-        if (state) {
+        if (state?.document === document && document.isClosed) {
           this.clearEditorDecorations(document);
-          void (this.changeQueues.get(key) ?? Promise.resolve()).then(() => state.writeQueue);
-          this.documents.delete(key);
+          void state.updateQueue.then(() => state.writeQueue).then(() => {
+            if (this.documents.get(key) === state) {
+              this.documents.delete(key);
+            }
+          });
         }
       }),
     );
 
     for (const editor of vscode.window.visibleTextEditors) {
       if (isTxtDocument(editor.document)) {
-        void this.ensureDocument(editor.document).then(() => this.refreshDocument(editor.document));
+        this.loadAndRefresh(editor.document);
       }
     }
     context.subscriptions.push(this);
@@ -126,7 +133,6 @@ export class HighlightController implements vscode.Disposable {
       disposable.dispose();
     }
     this.documents.clear();
-    this.changeQueues.clear();
     this.decorations.clear();
   }
 
@@ -141,10 +147,12 @@ export class HighlightController implements vscode.Disposable {
       return;
     }
 
-    const state = await this.ensureDocument(editor.document);
-    state.highlights = addHighlight(state.highlights, selection, color);
-    this.refreshDocument(editor.document);
-    this.scheduleSave(state);
+    const saveImmediately = !editor.document.isDirty;
+    const state = this.ensureDocument(editor.document);
+    await this.enqueueUpdate(state, () => {
+      state.highlights = addHighlight(state.highlights, selection, color);
+      this.highlightsChanged(state, saveImmediately);
+    });
   }
 
   private async removeFromSelection(): Promise<void> {
@@ -158,23 +166,44 @@ export class HighlightController implements vscode.Disposable {
       return;
     }
 
-    const state = await this.ensureDocument(editor.document);
-    const remaining = removeIntersectingHighlights(state.highlights, selection);
-    if (remaining.length === state.highlights.length) {
-      return;
-    }
-    state.highlights = remaining;
-    this.refreshDocument(editor.document);
-    this.scheduleSave(state);
+    const saveImmediately = !editor.document.isDirty;
+    const state = this.ensureDocument(editor.document);
+    await this.enqueueUpdate(state, () => {
+      const remaining = removeIntersectingHighlights(state.highlights, selection);
+      if (remaining.length !== state.highlights.length) {
+        state.highlights = remaining;
+        this.highlightsChanged(state, saveImmediately);
+      }
+    });
   }
 
-  private ensureDocument(document: vscode.TextDocument): Promise<DocumentHighlights> {
+  private loadAndRefresh(document: vscode.TextDocument): void {
+    const state = this.ensureDocument(document);
+    void this.enqueueUpdate(state, () => this.refreshDocument(document));
+  }
+
+  private enqueueUpdate(state: DocumentHighlights, update: () => void): Promise<void> {
+    state.updateQueue = state.updateQueue.then(update).catch((error: unknown) => {
+      void vscode.window.showErrorMessage(`Impossible de mettre à jour les surlignages : ${String(error)}`);
+    });
+    return state.updateQueue;
+  }
+
+  private ensureDocument(
+    document: vscode.TextDocument,
+    changes: readonly vscode.TextDocumentContentChangeEvent[] = [],
+  ): DocumentHighlights {
     const key = document.uri.toString();
     const cached = this.documents.get(key);
-    if (cached) {
-      return cached.loaded.then(() => cached);
+    if (cached?.document === document) {
+      return cached;
     }
 
+    const initialTextLength = changes.reduce(
+      (length, change) => length + change.rangeLength - change.text.length,
+      document.getText().length,
+    );
+    const previousWrites = cached?.updateQueue.then(() => cached.writeQueue) ?? Promise.resolve();
     const state: DocumentHighlights = {
       document,
       uri: document.uri,
@@ -182,20 +211,19 @@ export class HighlightController implements vscode.Disposable {
         path: companionFilePath(document.uri.path),
       }),
       highlights: [],
-      loaded: Promise.resolve(),
+      updateQueue: previousWrites.then(() => this.load(state, initialTextLength)),
       writeQueue: Promise.resolve(),
       savePending: false,
     };
-    state.loaded = this.load(state);
     this.documents.set(key, state);
-    return state.loaded.then(() => state);
+    return state;
   }
 
-  private async load(state: DocumentHighlights): Promise<void> {
+  private async load(state: DocumentHighlights, initialTextLength: number): Promise<void> {
     try {
       const contents = await vscode.workspace.fs.readFile(state.companionUri);
       state.highlights = parseHighlightDocument(new TextDecoder().decode(contents));
-      if (state.highlights.some((highlight) => highlight.end > state.document.getText().length)) {
+      if (state.highlights.some((highlight) => highlight.end > initialTextLength)) {
         throw new Error('A highlight position is outside the text document.');
       }
     } catch (error) {
@@ -209,16 +237,11 @@ export class HighlightController implements vscode.Disposable {
     }
   }
 
-  private async handleDocumentChange(
-    document: vscode.TextDocument,
+  private handleDocumentChange(
+    state: DocumentHighlights,
     contentChanges: readonly vscode.TextDocumentContentChangeEvent[],
     arrowInternal: boolean,
-    arrowTemporary: boolean,
-  ): Promise<void> {
-    if (!isTxtDocument(document) || contentChanges.length === 0) {
-      return;
-    }
-    const state = await this.ensureDocument(document);
+  ): void {
     const changes: TextChange[] = contentChanges.map((change) => ({
       rangeOffset: change.rangeOffset,
       rangeLength: change.rangeLength,
@@ -228,7 +251,7 @@ export class HighlightController implements vscode.Disposable {
     state.highlights = arrowInternal
       ? rebaseHighlightPositions(original, changes)
       : rebaseHighlights(original, changes);
-    this.refreshDocument(document);
+    this.refreshDocument(state.document);
 
     const changed = state.highlights.some(
       (highlight, index) =>
@@ -236,14 +259,20 @@ export class HighlightController implements vscode.Disposable {
         highlight.end !== original[index]?.end ||
         highlight.color !== original[index]?.color,
     ) || state.highlights.length !== original.length;
-    if (changed && !(arrowInternal && arrowTemporary)) {
+    state.savePending ||= changed;
+  }
+
+  private highlightsChanged(state: DocumentHighlights, saveImmediately: boolean): void {
+    state.savePending = true;
+    this.refreshDocument(state.document);
+    if (saveImmediately) {
       this.scheduleSave(state);
     }
   }
 
   private refreshDocument(document: vscode.TextDocument): void {
     const state = this.documents.get(document.uri.toString());
-    if (!state) {
+    if (state?.document !== document || document.isClosed) {
       return;
     }
     for (const editor of vscode.window.visibleTextEditors) {
@@ -276,16 +305,18 @@ export class HighlightController implements vscode.Disposable {
   }
 
   private scheduleSave(state: DocumentHighlights): void {
-    state.savePending = true;
+    if (!state.savePending) {
+      return;
+    }
+    state.savePending = false;
+    // Capture the ranges for this save before later edits update the in-memory ranges.
+    const highlights = state.highlights;
     state.writeQueue = state.writeQueue.then(async () => {
-      while (state.savePending) {
-        state.savePending = false;
-        const contents = serializeHighlightDocument(state.highlights);
-        await vscode.workspace.fs.writeFile(
-          state.companionUri,
-          Buffer.from(contents, 'utf8'),
-        );
-      }
+      const contents = serializeHighlightDocument(highlights);
+      await vscode.workspace.fs.writeFile(
+        state.companionUri,
+        Buffer.from(contents, 'utf8'),
+      );
     }).catch((error: unknown) => {
       void vscode.window.showErrorMessage(
         `Impossible d’enregistrer les surlignages dans ${state.companionUri.fsPath} : ${String(error)}`,
