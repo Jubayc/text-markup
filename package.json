@@ -20,7 +20,7 @@
     "commands": [
       {
         "command": "my-vscode-extension.drawArrow",
-        "title": "Dessiner une flèche"
+        "title": "Draw Arrow"
       },
       {
         "command": "my-vscode-extension.drawRectangle",
