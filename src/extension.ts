@@ -34,12 +34,16 @@ interface DrawingState {
   temporaryRanges: OffsetRange[];
   internalEditVersions: Set<number>;
   hasPrepared: boolean;
-  preparing: boolean;
+  preparation?: Promise<void>;
+  preparationChanges?: { version: number; changes: readonly OffsetChange[] }[];
   prepareAgain: boolean;
+  cancelled: boolean;
+  cancellation?: Promise<boolean>;
   finishing: boolean;
 }
 
 let drawingState: DrawingState | undefined;
+const pendingCleanups = new WeakMap<vscode.TextDocument, DrawingState>();
 
 function isTxtDocument(document: vscode.TextDocument): boolean {
   return document.uri.path.toLowerCase().endsWith('.txt');
@@ -68,9 +72,12 @@ function setDrawingContext(enabled: boolean): void {
 function clearDrawingState(state: DrawingState): void {
   if (drawingState === state) {
     drawingState = undefined;
-    setDrawingContext(false);
+    state.statusMessage.dispose();
   }
-  state.statusMessage.dispose();
+  if (!drawingState) {
+    const document = vscode.window.activeTextEditor?.document;
+    setDrawingContext(!!document && pendingCleanups.has(document));
+  }
 }
 
 async function removeTemporaryPadding(
@@ -79,6 +86,9 @@ async function removeTemporaryPadding(
   undoStops: { undoStopBefore: boolean; undoStopAfter: boolean },
 ): Promise<boolean> {
   const document = editor.document;
+  if (state.cancelled && document.isClosed) {
+    return state.temporaryRanges.length === 0;
+  }
   const deletions: vscode.Range[] = [];
   for (const range of state.temporaryRanges) {
     const start = document.positionAt(range.start);
@@ -96,64 +106,76 @@ async function removeTemporaryPadding(
     return true;
   }
 
-  if (document.isClosed) {
-    const edit = new vscode.WorkspaceEdit();
-    for (const range of deletions) {
-      edit.delete(document.uri, range);
-    }
-    return vscode.workspace.applyEdit(edit);
-  }
-
   const expectedVersion = document.version + 1;
-  state.internalEditVersions.add(expectedVersion);
   trackArrowEdit(document.uri.toString(), expectedVersion, true);
   try {
-    const applied = await editor.edit((builder) => {
+    let applied: boolean;
+    if (document.isClosed || (state.cancelled && !vscode.window.visibleTextEditors.includes(editor))) {
+      const edit = new vscode.WorkspaceEdit();
       for (const range of deletions) {
-        builder.delete(range);
+        edit.delete(document.uri, range);
       }
-    }, undoStops);
-    clearArrowEdit(document.uri.toString(), expectedVersion);
-    if (!applied) {
-      state.internalEditVersions.delete(expectedVersion);
+      applied = await vscode.workspace.applyEdit(edit);
     } else {
+      applied = await editor.edit((builder) => {
+        for (const range of deletions) {
+          builder.delete(range);
+        }
+      }, undoStops);
+    }
+    if (applied) {
       state.temporaryRanges = [];
     }
     return applied;
   } catch (error) {
-    state.internalEditVersions.delete(expectedVersion);
-    clearArrowEdit(document.uri.toString(), expectedVersion);
     void vscode.window.showErrorMessage(`Impossible de nettoyer les espaces temporaires : ${String(error)}`);
     return false;
+  } finally {
+    clearArrowEdit(document.uri.toString(), expectedVersion);
   }
 }
 
-async function cancelDrawing(
-  state: DrawingState,
-  editor: vscode.TextEditor = state.editor,
-): Promise<void> {
+function cancelDrawing(state: DrawingState): Promise<boolean> {
   if (state.finishing) {
-    return;
+    return Promise.resolve(false);
   }
-  clearDrawingState(state);
-  const applied = await removeTemporaryPadding(editor, state, {
-    undoStopBefore: true,
-    undoStopAfter: true,
+  if (state.cancellation) {
+    return state.cancellation;
+  }
+  state.cancelled = true;
+  const document = state.editor.document;
+  pendingCleanups.set(document, state);
+  state.cancellation = Promise.resolve(state.preparation).then(async () => {
+    const applied = await removeTemporaryPadding(state.editor, state, {
+      undoStopBefore: true,
+      undoStopAfter: true,
+    });
+    if (applied) {
+      pendingCleanups.delete(document);
+    } else {
+      void vscode.window.showErrorMessage('Les espaces temporaires n’ont pas pu être supprimés.');
+    }
+    return applied;
+  }).finally(() => {
+    state.cancellation = undefined;
+    clearDrawingState(state);
   });
-  if (!applied && !editor.document.isClosed) {
-    void vscode.window.showErrorMessage('Les espaces temporaires n’ont pas pu être supprimés.');
-  }
+  return state.cancellation;
 }
 
 async function prepareVisibleLines(state: DrawingState): Promise<void> {
+  if (state.cancelled || state.finishing) {
+    return;
+  }
   state.prepareAgain = true;
-  if (state.preparing || state.finishing) {
+  if (state.preparation) {
     return;
   }
 
-  state.preparing = true;
+  let finishPreparation!: () => void;
+  state.preparation = new Promise<void>((resolve) => { finishPreparation = resolve; });
   try {
-    while (state.prepareAgain && drawingState === state && !state.finishing) {
+    while (state.prepareAgain && drawingState === state && !state.cancelled && !state.finishing) {
       state.prepareAgain = false;
       const editor = state.editor;
       const document = editor.document;
@@ -184,8 +206,11 @@ async function prepareVisibleLines(state: DrawingState): Promise<void> {
       const expectedVersion = document.version + 1;
       state.internalEditVersions.add(expectedVersion);
       trackArrowEdit(document.uri.toString(), expectedVersion, true);
+      const changes: NonNullable<DrawingState['preparationChanges']> = [];
+      state.preparationChanges = changes;
+      let applied = false;
       try {
-        const applied = await editor.edit((builder) => {
+        applied = await editor.edit((builder) => {
           for (const addition of additions) {
             const line = document.lineAt(addition.line);
             builder.insert(line.range.end, ' '.repeat(addition.length));
@@ -194,19 +219,20 @@ async function prepareVisibleLines(state: DrawingState): Promise<void> {
           undoStopBefore: !state.hasPrepared,
           undoStopAfter: false,
         });
+        if (!applied) {
+          void vscode.window.showErrorMessage('Impossible de préparer les lignes visibles.');
+          void cancelDrawing(state);
+          return;
+        }
+      } finally {
         clearArrowEdit(document.uri.toString(), expectedVersion);
         if (!applied) {
           state.internalEditVersions.delete(expectedVersion);
-          void vscode.window.showErrorMessage('Impossible de préparer les lignes visibles.');
-          await cancelDrawing(state);
-          return;
+          for (const change of changes) {
+            state.temporaryRanges = rebaseTemporaryRanges(state.temporaryRanges, change.changes);
+          }
         }
-      } catch (error) {
-        state.internalEditVersions.delete(expectedVersion);
-        clearArrowEdit(document.uri.toString(), expectedVersion);
-        void vscode.window.showErrorMessage(`Impossible de préparer les lignes visibles : ${String(error)}`);
-        await cancelDrawing(state);
-        return;
+        state.preparationChanges = undefined;
       }
 
       const insertions = additions.map((addition) => ({
@@ -220,10 +246,20 @@ async function prepareVisibleLines(state: DrawingState): Promise<void> {
         return { start, end: start + addition.length };
       });
       state.temporaryRanges = normalizeTemporaryRanges([...rebased, ...newRanges]);
+      // Apply any user edits that arrived after VS Code inserted the spaces.
+      for (const change of changes) {
+        if (change.version !== expectedVersion) {
+          state.temporaryRanges = rebaseTemporaryRanges(state.temporaryRanges, change.changes);
+        }
+      }
       state.hasPrepared = true;
     }
+  } catch (error) {
+    void vscode.window.showErrorMessage(`Impossible de préparer les lignes visibles : ${String(error)}`);
+    void cancelDrawing(state);
   } finally {
-    state.preparing = false;
+    state.preparation = undefined;
+    finishPreparation();
   }
 }
 
@@ -370,6 +406,16 @@ export function activate(context: vscode.ExtensionContext): void {
     if (drawingState) {
       await cancelDrawing(drawingState);
     }
+    if (drawingState || vscode.window.activeTextEditor !== editor) {
+      return;
+    }
+    const pending = pendingCleanups.get(editor.document);
+    if (pending) {
+      pending.editor = editor;
+      if (!(await cancelDrawing(pending)) || drawingState || vscode.window.activeTextEditor !== editor) {
+        return;
+      }
+    }
     const state: DrawingState = {
       mode,
       documentUri: editor.document.uri.toString(),
@@ -383,8 +429,8 @@ export function activate(context: vscode.ExtensionContext): void {
       temporaryRanges: [],
       internalEditVersions: new Set(),
       hasPrepared: false,
-      preparing: false,
       prepareAgain: false,
+      cancelled: false,
       finishing: false,
     };
     drawingState = state;
@@ -396,14 +442,20 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand(commandId, async () => startDrawing('arrow')),
     vscode.commands.registerCommand(rectangleCommandId, async () => startDrawing('rectangle')),
     vscode.commands.registerCommand(cancelCommandId, async () => {
-      if (drawingState) {
-        await cancelDrawing(drawingState);
+      const editor = vscode.window.activeTextEditor;
+      const state = drawingState ?? (editor && pendingCleanups.get(editor.document));
+      if (state) {
+        if (editor?.document === state.editor.document) {
+          state.editor = editor;
+        }
+        await cancelDrawing(state);
       }
     }),
     vscode.window.onDidChangeTextEditorSelection(async (event) => {
       const state = drawingState;
       if (
         !state ||
+        state.cancelled ||
         state.finishing ||
         event.kind !== vscode.TextEditorSelectionChangeKind.Mouse
       ) {
@@ -412,7 +464,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
       const editor = event.textEditor;
       if (
-        editor.document.uri.toString() !== state.documentUri ||
+        editor.document !== state.editor.document ||
         !isTxtDocument(editor.document)
       ) {
         await cancelDrawing(state);
@@ -420,51 +472,56 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
 
-      state.editor = editor;
-      await drawInEditor(state, editor, editor.selection.active);
+      const end = editor.selection.active;
+      if (state.preparation) {
+        await state.preparation;
+      }
+      if (drawingState === state && !state.cancelled && !state.finishing) {
+        state.editor = editor;
+        await drawInEditor(state, editor, end);
+      }
     }),
     vscode.window.onDidChangeTextEditorVisibleRanges((event) => {
       const state = drawingState;
       if (
         state &&
+        !state.cancelled &&
         !state.finishing &&
-        event.textEditor.document.uri.toString() === state.documentUri
+        event.textEditor.document === state.editor.document
       ) {
         state.editor = event.textEditor;
         void prepareVisibleLines(state);
       }
     }),
     vscode.workspace.onDidChangeTextDocument((event) => {
-      const state = drawingState;
-      if (
-        !state ||
-        state.finishing ||
-        event.document.uri.toString() !== state.documentUri
-      ) {
+      const { document, contentChanges } = event;
+      const state = drawingState?.editor.document === document ? drawingState : pendingCleanups.get(document);
+      if (!state || state.finishing || contentChanges.length === 0) {
         return;
       }
-      if (state.internalEditVersions.delete(event.document.version)) {
-        clearArrowEdit(state.documentUri, event.document.version);
-        return;
+      const internal = state.internalEditVersions.delete(document.version);
+      if (state.preparationChanges) {
+        state.preparationChanges.push({ version: document.version, changes: contentChanges });
+      } else if (!internal) {
+        state.temporaryRanges = rebaseTemporaryRanges(state.temporaryRanges, contentChanges);
       }
-
-      state.temporaryRanges = rebaseTemporaryRanges(
-        state.temporaryRanges,
-        event.contentChanges,
-      );
-      void cancelDrawing(state, state.editor);
+      if (!internal && !state.cancelled) {
+        void cancelDrawing(state);
+      }
     }),
     vscode.window.onDidChangeActiveTextEditor((editor) => {
       const state = drawingState;
-      if (state && (!editor || editor.document.uri.toString() !== state.documentUri)) {
+      if (state && editor?.document !== state.editor.document) {
         void cancelDrawing(state);
       } else if (state && editor) {
         state.editor = editor;
+      } else {
+        setDrawingContext(!!editor && pendingCleanups.has(editor.document));
       }
     }),
     vscode.workspace.onDidCloseTextDocument((document) => {
       const state = drawingState;
-      if (state && document.uri.toString() === state.documentUri) {
+      if (state?.editor.document === document) {
         void cancelDrawing(state);
       }
     }),

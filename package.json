@@ -1,6 +1,6 @@
 {
-  "name": "my-vscode-extension",
-  "displayName": "My VS Code Extension",
+  "name": "text-markup",
+  "displayName": "TEXTMarkup",
   "description": "",
   "version": "0.0.1",
   "engines": {
@@ -95,5 +95,9 @@
     "@types/node": "^22.0.0",
     "@types/vscode": "^1.80.0",
     "typescript": "^5.0.0"
-  }
+  },
+   "repository": {
+  "type": "git",
+  "url": "https://github.com/Jubayc/text-markup"
+   }
 }
