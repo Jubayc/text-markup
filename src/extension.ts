@@ -185,7 +185,7 @@ async function prepareVisibleLines(state: DrawingState): Promise<void> {
       }
 
       const lines = lineNumbers.map((line) => document.lineAt(line));
-      const maximumLength = Math.max(...lines.map((line) => line.text.length));
+      const maximumLength = Math.max(80,...lines.map((line) => line.text.length));
       const additions: InsertedPadding[] = [];
       for (const line of lines) {
         const paddingLength = maximumLength - line.text.length;
